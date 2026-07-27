@@ -137,8 +137,18 @@ KIND=$(grep '^kind=' "$META" | cut -d= -f2- || true)
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ -n "$MODE" ] || MODE=no-mistakes
 
+# Resolve the branch that counts as "landed". FM_MERGE_TARGET_BRANCH is the same
+# explicit override bin/fm-merge-local.sh honours, for a home or project whose
+# working branch is not the remote's default. The landed-work test itself is
+# unchanged: work must be merged into the resolved branch or be on a remote
+# before a worktree may be discarded.
 default_branch() {
   local ref branch
+  if [ -n "${FM_MERGE_TARGET_BRANCH:-}" ]; then
+    git -C "$PROJ" show-ref --verify --quiet "refs/heads/$FM_MERGE_TARGET_BRANCH" || return 1
+    echo "$FM_MERGE_TARGET_BRANCH"
+    return 0
+  fi
   ref=$(git -C "$PROJ" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
   if [ -n "$ref" ]; then
     echo "${ref#origin/}"
