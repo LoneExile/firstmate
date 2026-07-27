@@ -25,8 +25,19 @@ PROJ=$(grep '^project=' "$META" | cut -d= -f2-)
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ "$MODE" = local-only ] || { echo "error: task $ID is mode=$MODE, not local-only; merge PR tasks with bin/fm-pr-merge.sh <id> <PR url> after approval" >&2; exit 1; }
 
+# Resolve the branch the fast-forward lands on. FM_MERGE_TARGET_BRANCH is the
+# explicit override for a home or project whose working branch is not the
+# remote's default (e.g. a long-lived fork branch, where origin/HEAD still
+# points at main). Every guard below still applies to the resolved branch: the
+# checkout must already be on it, clean, and the merge must be a clean
+# fast-forward.
 default_branch() {
   local ref branch
+  if [ -n "${FM_MERGE_TARGET_BRANCH:-}" ]; then
+    git -C "$PROJ" show-ref --verify --quiet "refs/heads/$FM_MERGE_TARGET_BRANCH" || return 1
+    echo "$FM_MERGE_TARGET_BRANCH"
+    return 0
+  fi
   ref=$(git -C "$PROJ" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
   if [ -n "$ref" ]; then
     echo "${ref#origin/}"
