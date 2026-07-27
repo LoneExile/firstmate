@@ -18,6 +18,13 @@
 // failure so the model is never left blind when restoration fails. It reads the
 // arm layer's existing `watcher: started|attached` readiness lines, so the
 // safety-critical bin/fm-watch-arm.sh loop is untouched.
+//
+// Away-mode ownership (AGENTS.md section 8): while state/.afk exists the
+// sub-supervisor daemon owns the sole watcher and needs the watch singleton
+// lock. This extension must not arm or re-arm during that window, and it must
+// drop any live arm child as soon as .afk appears so the daemon is not stuck
+// on a "already running" no-op. Leaving afk restores automatic arming. The
+// OpenCode twin gates new arms the same way via shouldArm.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -28,6 +35,9 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 type ArmResult = {
   ok: boolean;
   message: string;
+  // Set when startArm refused because state/.afk is present. Structured so
+  // restore/retry paths do not depend on message wording.
+  quiesced?: boolean;
 };
 
 type LockOwnership = "owned" | "missing" | "other";
@@ -50,12 +60,16 @@ const marker = `${state}/.omp-watch-extension-loaded`;
 // runs; the deduped durable queue is the truth the captain actually drains.
 const bannerPendingMarker = `${state}/.wake-banner-pending`;
 const wakeQueue = `${state}/.wake-queue`;
+// Durable away-mode flag owned by /afk; presence means the daemon owns the watcher.
+const afkFlag = `${state}/.afk`;
 const extensionVersion = `sha256:${createHash("sha256").update(readFileSync(extensionFile)).digest("hex")}`;
 const retryBaseMs = positiveInteger("FM_WATCH_REARM_RETRY_BASE_MS", 250);
 const retryMaxMs = positiveInteger("FM_WATCH_REARM_RETRY_MAX_MS", 4000);
 const retryLimit = positiveInteger("FM_WATCH_REARM_RETRY_LIMIT", 5);
 const armReadyTimeoutMs = positiveInteger("FM_OMP_ARM_READY_TIMEOUT_MS", 12000);
 const armRetireTimeoutMs = positiveInteger("FM_WATCH_ARM_RETIRE_TIMEOUT_MS", 1000);
+// How often to notice enter/leave of state/.afk while an arm child is live.
+const afkPollMs = positiveInteger("FM_WATCH_AFK_POLL_MS", 500);
 
 let child: ChildProcess | null = null;
 let retryTimer: NodeJS.Timeout | null = null;
@@ -107,6 +121,10 @@ function lockOwnership(): LockOwnership {
   return pidAlive(lockPid) ? "other" : "missing";
 }
 
+function afkPresent(): boolean {
+  return existsSync(afkFlag);
+}
+
 function markLoaded(): void {
   if (lockOwnership() === "other") return;
   mkdirSync(state, { recursive: true });
@@ -150,13 +168,59 @@ function classifyClose(stdout: string, stderr: string, code: number | null, sign
 }
 
 export default function (pi: ExtensionAPI) {
-  function stopArm(): void {
-    stopping = true;
+  let afkPollTimer: NodeJS.Timeout | null = null;
+  let lastAfkPresent = afkPresent();
+
+  // Quiet-stop: kill the live arm and cancel retries WITHOUT flipping `stopping`,
+  // so leaving afk can re-arm later. Full stop still sets stopping=true.
+  function releaseArmChild(): void {
     clearTimeout(retryTimer ?? undefined);
     retryTimer = null;
+    retryFailures = 0;
+    restoring = false;
     if (child) child.kill("SIGTERM");
     child = null;
   }
+
+  function stopArm(): void {
+    stopping = true;
+    if (afkPollTimer) {
+      clearInterval(afkPollTimer);
+      afkPollTimer = null;
+    }
+    releaseArmChild();
+  }
+
+  // Away mode takes the watch singleton: drop any extension-owned arm so the
+  // daemon's fm-watch.sh is not stuck on "already running".
+  function quiesceForAfk(): void {
+    if (stopping) return;
+    releaseArmChild();
+  }
+
+  function resumeAfterAfk(): void {
+    if (stopping) return;
+    if (afkPresent()) return;
+    if (lockOwnership() !== "owned") return;
+    startArm();
+  }
+
+  function pollAfkFlag(): void {
+    if (stopping) return;
+    const present = afkPresent();
+    if (present === lastAfkPresent) return;
+    lastAfkPresent = present;
+    if (present) {
+      quiesceForAfk();
+      return;
+    }
+    resumeAfterAfk();
+  }
+
+  afkPollTimer = setInterval(pollAfkFlag, afkPollMs);
+  afkPollTimer.unref();
+  // Session may load already in away mode; stay quiet from the first tick.
+  if (lastAfkPresent) quiesceForAfk();
 
   const cleanupOnProcessExit = () => {
     stopArm();
@@ -241,8 +305,13 @@ export default function (pi: ExtensionAPI) {
     let failure = "";
     for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
       if (stopping) return "";
+      // Away mode may land between the actionable close and this restore; the
+      // daemon owns the watcher then, so skip successor restoration quietly.
+      if (afkPresent()) return "";
       const replacement = startArm(predecessorArmPid);
       const successorChild = child;
+      // startArm reports ok+quiesced with no child while .afk is set.
+      if (replacement.quiesced) return "";
       if (replacement.ok && successorChild && (await waitForReadiness(successorChild))) return "";
       if (replacement.ok) {
         failure = "watcher: FAILED - OMP extension could not verify a ready successor watcher";
@@ -263,6 +332,7 @@ export default function (pi: ExtensionAPI) {
 
   function scheduleRetry(message: string, predecessorArmPid: string): void {
     if (stopping || child || retryTimer) return;
+    if (afkPresent()) return;
     const ownership = lockOwnership();
     if (ownership !== "owned") {
       surfaceFailure(`watcher: FAILED - OMP extension cannot restore continuity because this session no longer owns the lock\n${message}`);
@@ -286,6 +356,16 @@ export default function (pi: ExtensionAPI) {
 
   function startArm(predecessorArmPid = ""): ArmResult {
     if (stopping) return { ok: false, message: "watcher: not armed - OMP session is shutting down" };
+    // Away mode: daemon owns the sole watcher (AGENTS.md section 8). Refuse to
+    // arm or re-arm so we never hold the watch singleton lock out from under it.
+    if (afkPresent()) {
+      releaseArmChild();
+      return {
+        ok: true,
+        quiesced: true,
+        message: "watcher: quiesced - away mode is active; the sub-supervisor daemon owns the watcher",
+      };
+    }
     const ownership = lockOwnership();
     if (ownership === "other") return { ok: false, message: "watcher: read-only - session lock is held by another firstmate session" };
     if (ownership === "missing") {
@@ -340,6 +420,9 @@ export default function (pi: ExtensionAPI) {
       settleReadiness(false);
       if (child === armChild) child = null;
       if (stopping) return;
+      // Mid-cycle afk enter (or our own quiesce TERM) must not re-arm or poke the
+      // primary; the daemon owns triage for the rest of the away stretch.
+      if (afkPresent()) return;
       const classification = classifyClose(stdout, stderr, code, signal);
       const predecessor = String(armChild.pid ?? "");
       if (classification.kind === "actionable") {
@@ -379,6 +462,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on?.("session_start", () => {
     markLoaded();
+    lastAfkPresent = afkPresent();
+    if (lastAfkPresent) quiesceForAfk();
   });
   pi.on?.("session_shutdown", () => {
     stopArm();
