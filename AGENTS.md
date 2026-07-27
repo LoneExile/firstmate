@@ -68,6 +68,9 @@ config/backlog-backend  backlog backend override; LOCAL, gitignored; absent or "
 config/backend  runtime session-provider backend override for new tasks; LOCAL, gitignored; absent = falls through to runtime auto-detection (the runtime firstmate itself is executing inside), then the herdr default; herdr is the first-class default backend (docs/herdr-backend.md) and tmux is a first-class alternative (docs/tmux-backend.md), while zellij, orca, and cmux are experimental spawn backends (docs/zellij-backend.md, docs/orca-backend.md, docs/cmux-backend.md) - herdr and cmux can also be selected by runtime auto-detection, zellij and orca never are (always explicit); not inherited into secondmate homes
 config/cmux-socket-password  optional cmux control-socket password; LOCAL, gitignored; read fresh on every cmux CLI call and passed through without ever overriding an operator's own ambient CMUX_SOCKET_PASSWORD when absent (docs/cmux-backend.md "Setup")
 config/wedge-alarm  optional away-mode wedge-alarm active-alert directives; LOCAL, gitignored; absent means auto (macOS Notification Center when available); see docs/wedge-alarm.md
+config/gitea-token  private Gitea HTTPS token (single line); LOCAL, gitignored mode 600; consumed by bin/fm-gitea-credential.sh so project remotes never embed userinfo (docs/configuration.md "Gitea HTTPS auth")
+config/gitea-username  Gitea username for the credential helper; LOCAL, gitignored; default written by bin/fm-gitea-auth-setup.sh
+config/gitea-host  Gitea HTTPS host gate for the credential helper; LOCAL, gitignored; default private-git.ocin.cloud
 config/x-mode.env    generated X-mode watcher cadence; LOCAL, gitignored; source before arming watcher when present
 data/                personal fleet records; LOCAL, gitignored as a whole
   backlog.md         task queue, dependencies, history
