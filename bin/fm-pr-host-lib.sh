@@ -18,9 +18,12 @@
 #   3. a userinfo token embedded in a matching-host https remote of the given worktree
 #      (e.g. an https://<user>:<token>@<host>/... remote the crewmate already pushes to)
 #
-# Gitea calls need `curl` and `jq`. If either is missing, or no token resolves,
-# the gitea path returns non-zero so callers fall back exactly as they do on a
-# gh lookup error (fail-safe: never claim work is landed on an inconclusive read).
+# Gitea calls need `jq`, a resolvable token, and a transport. The transport is
+# curl, falling back to the `tea` CLI when curl is absent or cannot reach the
+# host; see the "Gitea transport" section below for the exact fallback rule.
+# If jq is missing, no token resolves, or no transport can reach the host, the
+# gitea path returns non-zero so callers fall back exactly as they do on a gh
+# lookup error (fail-safe: never claim work is landed on an inconclusive read).
 #
 # Source this file; call the fm_pr_* functions. This library sets the shell
 # variables PR_HOST / PR_BASE / PR_OWNER / PR_REPO / PR_NUMBER as a side effect
@@ -95,18 +98,148 @@ fm_gitea_token() {  # [worktree]
   return 1
 }
 
+# --- Gitea transport -------------------------------------------------------
+#
+# Every Gitea REST call in this library goes through _fm_gitea_curl, so the
+# "HTTP client unusable" fallback lives in exactly one place and every caller
+# (fm-pr-check.sh's head lookup, fm-pr-merge.sh's merge, fm-teardown.sh's
+# landed-check) inherits it without a second per-caller code path.
+#
+# Transport order, per call:
+#   1. curl, when it is installed and can reach the host
+#   2. `tea api`, the Gitea CLI's authenticated REST passthrough, which speaks
+#      the same endpoints and returns the same JSON
+#
+# The fallback trigger is deliberately narrow: an unusable HTTP client. Token
+# resolution is unchanged and still gates every accessor before this layer, so a
+# missing or wrong firstmate token keeps failing exactly as it does today rather
+# than silently re-authorizing the call under tea's separately configured login.
+#
+# A transport that obtains an HTTP status has an authoritative answer from the
+# server: that answer is used as-is and the fallback is NOT consulted, so a
+# definitive 404/405 can never be masked by a second opinion. The fallback runs
+# only when a transport produced no HTTP status at all (client absent, DNS
+# failure, refused connection). When no transport can produce a status the call
+# fails, because an inconclusive read must never be reported as a merge state.
+
+# HTTP status and response body of the most recent _fm_gitea_curl call.
+# FM_GITEA_STATUS is empty when no server answered at all.
+FM_GITEA_STATUS=
+FM_GITEA_BODY=
+# Latched once per process when curl is proven unable to produce a status, so a
+# run against a dead client pays its connect timeout once rather than per call.
+FM_GITEA_HTTP_DEAD=
+
+# Echo the tea login name configured for <base-url>'s host, or non-zero when tea
+# is unavailable or holds no login for that host.
+_fm_gitea_tea_login() {  # <base-url>
+  local base=$1 host name
+  command -v tea >/dev/null 2>&1 || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  host=${base#http://}
+  host=${host#https://}
+  host=${host%%/*}
+  [ -n "$host" ] || return 1
+  name=$(tea logins list --output json 2>/dev/null \
+    | jq -r --arg h "$host" \
+        '[ .[] | select(((.url // "") | sub("^https?://"; "") | sub("/.*$"; "")) == $h) ]
+         | .[0].name // empty' 2>/dev/null) || return 1
+  [ -n "$name" ] || return 1
+  printf '%s' "$name"
+}
+
+# curl transport. Sets FM_GITEA_STATUS/FM_GITEA_BODY and returns 0 only when the
+# server answered with an HTTP status; returns non-zero for "no status at all".
+_fm_gitea_transport_http() {  # <token> <method> <url> [json-body]
+  local tok=$1 method=$2 url=$3 body=${4:-} tmp code rc
+  command -v curl >/dev/null 2>&1 || return 1
+  tmp=$(mktemp) || return 1
+  if [ -n "$body" ]; then
+    code=$(curl -sS -o "$tmp" -w '%{http_code}' -X "$method" \
+      -H "Authorization: token $tok" \
+      -H "Content-Type: application/json" \
+      -d "$body" "$url" 2>/dev/null)
+  else
+    code=$(curl -sS -o "$tmp" -w '%{http_code}' -X "$method" \
+      -H "Authorization: token $tok" "$url" 2>/dev/null)
+  fi
+  rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$code" ] || [ "$code" = 000 ]; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  FM_GITEA_STATUS=$code
+  FM_GITEA_BODY=$(cat "$tmp")
+  rm -f -- "$tmp"
+  return 0
+}
+
+# tea CLI transport. `tea api` exits 0 even for a 4xx, so the HTTP status is
+# read from the status line it writes to stderr under -i; no status line means
+# the request never reached the server.
+_fm_gitea_transport_tea() {  # <method> <url> [json-body]
+  local method=$1 url=$2 body=${3:-} base login errf out code
+  base=${url#http://}
+  base=${base#https://}
+  base="https://${base%%/*}"
+  login=$(_fm_gitea_tea_login "$base") || return 1
+  errf=$(mktemp) || return 1
+  local args=(api -i --login "$login" -X "$method")
+  [ -z "$body" ] || args+=(-d "$body")
+  args+=("$url")
+  out=$(tea "${args[@]}" 2>"$errf")
+  code=$(sed -n '1s|^HTTP/[0-9.]* *\([0-9][0-9][0-9]\).*|\1|p' "$errf")
+  rm -f -- "$errf"
+  [ -n "$code" ] || return 1
+  FM_GITEA_STATUS=$code
+  FM_GITEA_BODY=$out
+  return 0
+}
+
 # Low-level Gitea REST call. Echoes the response body; non-zero on HTTP error.
 _fm_gitea_curl() {  # <token> <method> <url> [json-body]
   local tok=$1 method=$2 url=$3 body=${4:-}
-  command -v curl >/dev/null 2>&1 || return 1
-  if [ -n "$body" ]; then
-    curl -fsS -X "$method" \
-      -H "Authorization: token $tok" \
-      -H "Content-Type: application/json" \
-      -d "$body" "$url"
+  FM_GITEA_STATUS=
+  FM_GITEA_BODY=
+  if [ -z "$FM_GITEA_HTTP_DEAD" ] \
+    && _fm_gitea_transport_http "$tok" "$method" "$url" "$body"; then
+    :
   else
-    curl -fsS -X "$method" -H "Authorization: token $tok" "$url"
+    FM_GITEA_HTTP_DEAD=1
+    _fm_gitea_transport_tea "$method" "$url" "$body" || return 1
   fi
+  case "$FM_GITEA_STATUS" in
+    2??) printf '%s' "$FM_GITEA_BODY"; return 0 ;;
+  esac
+  return 1
+}
+
+# Explain a failed Gitea merge from the recorded status/body. Gitea answers a
+# non-mergeable PR - including a branch the repository blocks as out of date -
+# with 405; `tea pr merge` renders that as the misleading "failed to merge PR,
+# is it still open?", so the status and Gitea's own message are reported instead.
+_fm_gitea_merge_explain() {  # <pr-number>
+  local n=$1 msg=
+  if [ -n "$FM_GITEA_BODY" ] && command -v jq >/dev/null 2>&1; then
+    msg=$(printf '%s' "$FM_GITEA_BODY" | jq -r '.message // empty' 2>/dev/null)
+  fi
+  case "$FM_GITEA_STATUS" in
+    "")
+      echo "error: PR #$n was NOT merged: no transport could reach the Gitea host (curl and the tea CLI both failed), so its merge state is unknown" >&2
+      ;;
+    405)
+      echo "error: PR #$n is not mergeable (Gitea 405${msg:+: $msg}). If the repository blocks merging an out-of-date branch, update the PR branch, wait for CI to pass on the NEW head, then merge again." >&2
+      ;;
+    409)
+      echo "error: PR #$n has merge conflicts (Gitea 409${msg:+: $msg})" >&2
+      ;;
+    401|403)
+      echo "error: PR #$n merge was refused by Gitea ($FM_GITEA_STATUS${msg:+: $msg}); the credential may lack merge scope" >&2
+      ;;
+    *)
+      echo "error: PR #$n merge failed (Gitea $FM_GITEA_STATUS${msg:+: $msg})" >&2
+      ;;
+  esac
 }
 
 # Host of a PR ref: for a URL, the URL's host; for a bare number, the worktree
@@ -237,9 +370,12 @@ fm_pr_merge() {  # <pr-url> <method> [worktree] [-- <extra gh-axi args>]
         rebase) do_val=rebase ;;
         *) do_val=squash ;;
       esac
-      _fm_gitea_curl "$tok" POST \
+      if ! _fm_gitea_curl "$tok" POST \
         "$PR_BASE/api/v1/repos/$PR_OWNER/$PR_REPO/pulls/$PR_NUMBER/merge" \
-        "{\"Do\":\"$do_val\",\"delete_branch_after_merge\":true}" >/dev/null
+        "{\"Do\":\"$do_val\",\"delete_branch_after_merge\":true}" >/dev/null; then
+        _fm_gitea_merge_explain "$PR_NUMBER"
+        return 1
+      fi
       ;;
     *) return 1 ;;
   esac

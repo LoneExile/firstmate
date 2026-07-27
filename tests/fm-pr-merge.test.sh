@@ -90,6 +90,7 @@ run_pr_merge() {
   FM_STATE_OVERRIDE="$case_dir/state" \
   FM_TEST_GH_AXI_LOG="$case_dir/gh-axi.log" \
   FM_TEST_CURL_LOG="$case_dir/curl.log" \
+  FM_TEST_TEA_LOG="$case_dir/tea.log" \
   FM_GITEA_TOKEN=testtoken \
   PATH="$case_dir/fakebin:$PATH" \
     "$PR_MERGE" "$@"
@@ -102,30 +103,101 @@ run_pr_merge() {
 }
 
 # Gitea REST mock: answers the pull GET (head sha) and records the merge POST.
-# fm-pr-check.sh's head lookup and fm_pr_merge both go through this curl stub, so
-# the whole Gitea path runs without touching gh-axi.
+# fm-pr-check.sh's head lookup and fm_pr_merge both go through the same transport
+# helper, so the whole Gitea path runs without touching gh-axi.
+#
+# The curl stub emulates the flags the transport depends on - `-o <file>` for the
+# body and `-w %{http_code}` for the status - and exits 0 for any answered
+# request, as real curl does without -f. The tea stub mirrors `tea api -i`
+# (verified against tea 0.14.2): status line to stderr, body to stdout, exit 0
+# even for a 4xx. Both are installed for every Gitea case so a test can assert
+# which transport actually served the call.
 add_gitea_mocks() {
   local case_dir=$1
+  cat > "$case_dir/fakebin/_gitea_fixture" <<'SH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "POST "*/pulls/*/merge) printf '200\t' ;;
+  "GET "*/pulls/*) printf '200\t{"merged":false,"state":"open","head":{"sha":"%s"}}' "${FM_TEST_GITEA_HEAD:-deadbeefcafefeed0000000000000000deadbeef}" ;;
+  *) printf '404\t{"message":"not found"}' ;;
+esac
+SH
   cat > "$case_dir/fakebin/curl" <<'SH'
 #!/usr/bin/env bash
-method=GET url= data=
+method=GET url= data= outfile= writefmt=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -X) method=$2; shift 2 ;;
     -d) data=$2; shift 2 ;;
+    -o) outfile=$2; shift 2 ;;
+    -w) writefmt=$2; shift 2 ;;
     -H) shift 2 ;;
     http://*|https://*) url=$1; shift ;;
     *) shift ;;
   esac
 done
 printf '%s %s %s\n' "$method" "$url" "$data" >> "$FM_TEST_CURL_LOG"
-case "$method $url" in
-  "POST "*/pulls/*/merge) exit 0 ;;
-  "GET "*/pulls/*) printf '{"merged":false,"state":"open","head":{"sha":"%s"}}\n' "${FM_TEST_GITEA_HEAD:-deadbeefcafefeed0000000000000000deadbeef}" ;;
-  *) exit 22 ;;
-esac
+answer=$("${0%/*}/_gitea_fixture" "$method" "$url")
+body=${answer#*$'\t'}
+if [ -n "$outfile" ]; then printf '%s' "$body" > "$outfile"; else printf '%s' "$body"; fi
+[ -z "$writefmt" ] || printf '%s' "${answer%%$'\t'*}"
+exit 0
+SH
+  cat > "$case_dir/fakebin/tea" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = logins ] && [ "${2:-}" = list ]; then
+  printf '[{"name":"fmtest-login","url":"https://gitea.example.com","user":"fmtest"}]'
+  exit 0
+fi
+[ "${1:-}" = api ] || exit 1
+shift
+method=GET url= data=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -i) shift ;;
+    -X) method=$2; shift 2 ;;
+    -d) data=$2; shift 2 ;;
+    --login) shift 2 ;;
+    http://*|https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s %s %s\n' "$method" "$url" "$data" >> "$FM_TEST_TEA_LOG"
+answer=$("${0%/*}/_gitea_fixture" "$method" "$url")
+printf 'HTTP/1.1 %s STATUS\n' "${answer%%$'\t'*}" >&2
+printf '%s' "${answer#*$'\t'}"
+exit 0
+SH
+  chmod +x "$case_dir/fakebin/_gitea_fixture" "$case_dir/fakebin/curl" "$case_dir/fakebin/tea"
+}
+
+# Reproduce the live 2026-07-26 blocker: the HTTP client is installed but cannot
+# reach the host, so it exits non-zero without ever producing an HTTP status.
+break_http_client() {
+  local case_dir=$1
+  cat > "$case_dir/fakebin/curl" <<'SH'
+#!/usr/bin/env bash
+printf 'UNREACHABLE %s\n' "$*" >> "$FM_TEST_CURL_LOG"
+echo "curl: (6) Could not resolve host: gitea.example.com" >&2
+exit 6
 SH
   chmod +x "$case_dir/fakebin/curl"
+}
+
+# Neither transport can reach the host: tea also fails without a status line.
+break_tea_client() {
+  local case_dir=$1
+  cat > "$case_dir/fakebin/tea" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = logins ] && [ "${2:-}" = list ]; then
+  printf '[{"name":"fmtest-login","url":"https://gitea.example.com","user":"fmtest"}]'
+  exit 0
+fi
+printf '%s\n' "$*" >> "$FM_TEST_TEA_LOG"
+echo "Error: request failed" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/tea"
 }
 
 test_records_pr_and_head_before_merging() {
@@ -369,6 +441,89 @@ test_gitea_explicit_merge_method_via_rest() {
   pass "fm-pr-merge honors an explicit Gitea merge method (--rebase) on the REST merge"
 }
 
+# --- (i) tea CLI fallback when the HTTP client cannot reach the host ---------
+#
+# The live 2026-07-26 blocker: fm-pr-check.sh and fm-pr-merge.sh share one
+# transport helper, so a dead HTTP client took out BOTH at once - no merges and
+# no pr_head recorded. The durable record a fallback merge leaves must be
+# indistinguishable from a healthy one.
+
+test_gitea_merge_falls_back_to_tea_when_http_unreachable() {
+  local case_dir
+  case_dir=$(make_case gitea-merge-tea-fallback)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  break_http_client "$case_dir"
+  : > "$case_dir/gh-axi.log"
+  : > "$case_dir/curl.log"
+  : > "$case_dir/tea.log"
+
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/9 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "tea-fallback: fm-pr-merge failed with an unreachable HTTP client"$'\n'"$(cat "$case_dir/stderr")"
+
+  # Same durable record as the healthy REST path: same pr=, same pr_head=.
+  assert_grep 'pr=https://gitea.example.com/example/repo/pulls/9' "$case_dir/state/task-x1.meta" \
+    "tea-fallback: pr= was not recorded"
+  assert_grep 'pr_head=deadbeefcafefeed0000000000000000deadbeef' "$case_dir/state/task-x1.meta" \
+    "tea-fallback: pr_head= was not recorded through the tea fallback"
+  grep -qF 'UNREACHABLE' "$case_dir/curl.log" \
+    || fail "tea-fallback: the HTTP client was not attempted first"
+  grep -qF 'POST https://gitea.example.com/api/v1/repos/example/repo/pulls/9/merge' "$case_dir/tea.log" \
+    || fail "tea-fallback: the merge did not go through tea"$'\n'"$(cat "$case_dir/tea.log")"
+  grep -qF '"Do":"squash"' "$case_dir/tea.log" \
+    || fail "tea-fallback: default squash was not sent through tea"
+  [ ! -s "$case_dir/gh-axi.log" ] \
+    || fail "tea-fallback: a Gitea merge leaked to gh-axi"
+  pass "with an unreachable HTTP client, fm-pr-merge still records pr=/pr_head= and merges through tea"
+}
+
+test_gitea_check_records_head_through_tea() {
+  local case_dir
+  case_dir=$(make_case gitea-check-tea-fallback)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  break_http_client "$case_dir"
+  : > "$case_dir/tea.log"
+
+  # fm-pr-merge.sh drives fm-pr-check.sh, so this asserts the recorder half:
+  # before the fix a dead HTTP client silently left pr_head= off the record.
+  FM_ROOT_OVERRIDE="$ROOT" \
+  FM_STATE_OVERRIDE="$case_dir/state" \
+  FM_TEST_CURL_LOG="$case_dir/curl.log" \
+  FM_TEST_TEA_LOG="$case_dir/tea.log" \
+  FM_GITEA_TOKEN=testtoken \
+  PATH="$case_dir/fakebin:$PATH" \
+    "$ROOT/bin/fm-pr-check.sh" task-x1 https://gitea.example.com/example/repo/pulls/9 \
+    > "$case_dir/check.out" 2> "$case_dir/check.err" \
+    || fail "tea-check: fm-pr-check.sh failed"$'\n'"$(cat "$case_dir/check.err")"
+
+  assert_grep 'pr_head=deadbeefcafefeed0000000000000000deadbeef' "$case_dir/state/task-x1.meta" \
+    "tea-check: pr_head= was silently omitted instead of resolved through tea"
+  pass "fm-pr-check.sh records pr_head= through tea when the HTTP client cannot reach the host"
+}
+
+test_gitea_merge_refuses_when_no_transport_reaches_host() {
+  local case_dir rc
+  case_dir=$(make_case gitea-merge-no-transport)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  break_http_client "$case_dir"
+  break_tea_client "$case_dir"
+
+  set +e
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/9 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  [ "$rc" -ne 0 ] \
+    || fail "no-transport: fm-pr-merge reported success though no transport reached the host"
+  assert_grep 'NOT merged' "$case_dir/stderr" \
+    "no-transport: did not state plainly that the merge did not happen"
+  pass "fm-pr-merge refuses, rather than implying a merge, when no transport can reach the host"
+}
+
 test_records_pr_and_head_before_merging
 test_merge_failure_propagates_after_recording
 test_extra_merge_args_forwarded
@@ -381,3 +536,6 @@ test_method_equals_merge_method_not_overridden
 test_parses_pr_url_for_gh_axi
 test_gitea_pr_records_and_merges_via_rest
 test_gitea_explicit_merge_method_via_rest
+test_gitea_merge_falls_back_to_tea_when_http_unreachable
+test_gitea_check_records_head_through_tea
+test_gitea_merge_refuses_when_no_transport_reaches_host

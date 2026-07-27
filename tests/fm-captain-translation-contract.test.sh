@@ -102,6 +102,7 @@ test_verbatim_internal_evidence_is_rejected_from_chat() {
 test_routine_no_action_response_is_event_scoped() {
   local contract
   contract=$(section_9)
+  # shellcheck disable=SC2016  # Backticks are AGENTS.md markdown quoted verbatim; nothing here may expand.
   assert_contains "$contract" 'reply exactly `Captain, shipshape.` without characterizing the visible session' \
     "section 9 does not require the exact event-scoped routine no-action response"
   assert_not_contains "$contract" 'Captain, no decision is needed.' \
