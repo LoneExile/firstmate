@@ -31,10 +31,13 @@ Do not sweep another home's endpoints or infer ownership from a matching window 
 
 Before relaunch, prove that no live agent still owns the recorded task and that the existing worktree remains available.
 Preserve its uncommitted changes and commits, keep the same task identity, and resume or relaunch the recorded harness in that existing worktree with the same brief plus a concise progress note.
+A note added to the brief reaches only the session that reads the brief at launch, so append it before the relaunch, never as a way to tell a still-running agent something.
 Do not use a fresh generic spawn while the recorded worktree is unaccounted for, because allocating another worktree can split one task across two copies.
 If the worktree or ownership cannot be reconciled safely, leave all state intact and report the task failed or blocked with the conflicting evidence.
 
 ## Live-endpoint escalation
+
+Every step below except the relaunch is a message to a running agent, so it keeps `fm-send`'s default `--to-agent`, which refuses when the pane holds a bare shell instead of confirming a steer that nobody received.
 
 Escalate in order:
 
@@ -43,6 +46,7 @@ Escalate in order:
 3. If the crewmate is confused or looping, interrupt with the adapter's interrupt key, then redirect with one corrective line.
    For example, for a single-Escape adapter: `FM_HOME=<this-firstmate-home> bin/fm-send.sh <window> --key Escape`.
 4. If the crewmate is genuinely wedged after redirection, exit the agent with the adapter's exit command and relaunch with the same brief plus a `progress so far` note appended to it.
+   Send the relaunch command with `bin/fm-send.sh <target> --to-shell <command>` so the send refuses instead of typing a shell command into the input of an agent that never actually exited; a refusal here means the exit did not take, so exit it again rather than re-sending.
    Genuine wedging means looping, unresponsive, repeating the same obstacle, or truly dead.
    A low context reading is not wedging; modern harnesses auto-compact and keep going.
    The worktree and commits persist, so relaunch is cheap.

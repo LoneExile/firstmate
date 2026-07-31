@@ -85,6 +85,9 @@ Unsupported supervisor backends refuse at daemon startup.
 Stalled escalation delivery writes `state/.subsuper-inject-wedged` and attempts a configured backend-independent active alert after `FM_MAX_DEFER_SECS` instead of silently deferring forever.
 On an unmarked return, `bin/fm-afk-return.sh` owns ordered shutdown, durable catch-up evidence, and the fail-closed gate that keeps ordinary work behind every live firstmate-actionable blocker.
 `fm-send.sh` selects a pre-Enter popup-settle for slash commands and for codex `$...` skill invocations using metadata-routed target `harness=` values, then adds its own `FM_SEND_SETTLE` pause after successful text sends so immediate peeks catch the receiving turn starting; the sub-supervisor uses only the shared submit core and does not pay that post-submit pause.
+`fm-send.sh` also asserts WHO is listening before a text send, closing the asymmetry with the daemon's dead-shell injection guard above: a text send declares `--to-agent` (the default) or `--to-shell`, and refuses when `fm_backend_agent_state` confidently contradicts it, because a shell prompt accepts, echoes, and clears typed text exactly like an agent composer, so a steer that lands in an exited pane's shell and a relaunch command that lands in a live agent's composer both used to exit 0 as confirmed deliveries.
+Only `alive` and `dead` refuse; `missing` is left to the send itself, which already fails loudly against an absent endpoint, and `ambiguous`/`unreadable` deliver with the unproven recipient disclosed on stderr rather than swallowed.
+Delivery is verified per submit and never retyped, so a line that arrives more than once arrived from more than one send, not from a retry.
 
 ## Busy state is semantic, per adapter
 

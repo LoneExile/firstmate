@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Send one line of literal text to a crewmate endpoint, then Enter.
-# Usage: fm-send.sh <target> <text...>
+# Usage: fm-send.sh <target> [--to-agent|--to-shell] <text...>
 #   <target> may be an exact task id, a legacy fm-<id> task label resolved
 #   through this home's state/<id>.meta, or an explicit well-formed backend
 #   target. fm-send refuses unresolved guesses rather than falling back to a
@@ -20,6 +20,20 @@
 # Tune with FM_SEND_RETRIES (default 3) / FM_SEND_SLEEP (0.4).
 # Slash commands, and codex `$...` skill invocations resolved through harness
 # meta, get a longer pre-Enter settle so completion popups do not swallow Enter.
+#
+# Recipient assertion: a text send declares WHO must be listening at the target,
+# and refuses on a confident contradiction. Default `--to-agent` means a running
+# harness agent; `--to-shell` means an exited pane's bare shell, which is what a
+# relaunch command needs. This is not a backend-readiness preflight (see the
+# note further down): readiness asks whether the endpoint can be reached, which
+# the active send paths already own. A shell prompt accepts, echoes, and clears
+# typed text exactly like an agent composer, so without this assertion a steer
+# aimed at a running agent that lands in an exited pane's shell, or a relaunch
+# command aimed at a shell that lands in a live agent's composer, is a CONFIRMED
+# delivery to the wrong recipient. Only `alive` and `dead` from
+# fm_backend_agent_state are confident enough to refuse on; every weaker verdict
+# is disclosed rather than swallowed. --key takes no recipient assertion: an
+# interrupt is valid for either recipient, so combining them is an error.
 #
 # From-firstmate marker: when the resolved target is a task selector whose meta
 # records kind=secondmate, the text uses the live-charter-compatible
@@ -206,6 +220,46 @@ fm_send_resolve_target() {  # <raw-target>
   return 1
 }
 
+# fm_send_assert_recipient: refuse a text send whose declared recipient is
+# confidently contradicted by the recovery-grade classifier
+# (fm_backend_agent_state, bin/fm-backend.sh).
+#
+# Only `alive` and `dead` are confident: `alive` is a verified running harness
+# agent, `dead` is an endpoint that exists and confidently has no agent, i.e. a
+# bare shell prompt. Those are exactly the two verdicts that already license
+# recovery, and they are the only two that license a refusal here.
+#
+# `missing` is deliberately NOT a refusal: an absent endpoint already fails
+# loudly in the send itself (fm_tmux_submit_core reports `send-failed` when
+# `tmux send-keys -l` cannot reach the target, and the herdr/zellij/cmux send
+# paths verify their target before typing), so refusing here would only
+# duplicate an existing loud failure.
+#
+# `ambiguous` and `unreadable` are a real but transient inability to prove the
+# recipient on a backend that normally can, so they proceed with the uncertainty
+# disclosed on stderr rather than swallowed. `unverified` means the backend
+# exposes no classifier at all - a static, documented limitation of that
+# adapter, not a per-send surprise - so it proceeds silently.
+fm_send_assert_recipient() {  # <backend> <target> <expect:agent|shell>
+  local backend=$1 target=$2 expect=$3 verdict
+  verdict=$(fm_backend_agent_state "$backend" "$target" 2>/dev/null) || verdict=unreadable
+  [ -n "$verdict" ] || verdict=unreadable
+  case "$expect:$verdict" in
+    agent:dead)
+      echo "error: text not sent to $target (recipient mismatch: --to-agent, but $backend reports the endpoint exists with no agent, so the text would be typed at a bare shell prompt and confirmed as delivered to nobody). Relaunch the agent, or pass --to-shell if this text really is a shell command." >&2
+      return 1
+      ;;
+    shell:alive)
+      echo "error: text not sent to $target (recipient mismatch: --to-shell, but $backend reports a live agent, so the text would land in the agent's input as a message instead of executing). Exit the agent first, or drop --to-shell if this text really is a message." >&2
+      return 1
+      ;;
+    *:ambiguous|*:unreadable)
+      echo "warning: recipient of this send to $target is unproven ($backend reports '$verdict'); delivery is confirmed below but the receiving process is not." >&2
+      ;;
+  esac
+  return 0
+}
+
 RAW_TARGET=$1
 fm_send_resolve_target "$RAW_TARGET" || exit 1
 T=$RESOLVED_TARGET
@@ -233,11 +287,25 @@ fi
 # unknown and treated as non-codex (the safe default that keeps the fast path).
 # The target's BACKEND comes from selector meta, from matching an explicit target
 # back to recorded meta, or from strict explicit-target shape validation.
-# Do not add a separate passive liveness preflight here. Active send paths own
-# backend readiness: herdr, for example, must route through its session-aware
-# target_ready path before sending, while zellij verifies pane labels in its
-# send implementation. A failed backend send is still surfaced below as a hard
-# error with the attempted resolution attached.
+# A recipient assertion is NOT the passive liveness preflight this file has
+# always refused to add. Readiness ("can this endpoint be reached") is owned by
+# the active send paths: herdr routes through its session-aware target_ready
+# path before sending, zellij verifies pane labels in its send implementation,
+# and a failed backend send is still surfaced below as a hard error with the
+# attempted resolution attached. Do not duplicate any of that here. The
+# assertion below answers the different question none of those paths ask - which
+# PROCESS is listening - because a confirmed submit into the wrong recipient is
+# indistinguishable from a correct one without it.
+EXPECT_RECIPIENT=agent
+RECIPIENT_EXPLICIT=0
+case "${1:-}" in
+  --to-agent) EXPECT_RECIPIENT=agent; RECIPIENT_EXPLICIT=1; shift ;;
+  --to-shell) EXPECT_RECIPIENT=shell; RECIPIENT_EXPLICIT=1; shift ;;
+esac
+if [ "${1:-}" = "--key" ] && [ "$RECIPIENT_EXPLICIT" = 1 ]; then
+  echo "error: --to-shell/--to-agent does not apply to --key; an interrupt is valid for either recipient" >&2
+  exit 1
+fi
 
 if [ "${1:-}" = "--key" ]; then
   if ! fm_backend_send_key "$TARGET_BACKEND" "$T" "$2" "$EXPECTED_LABEL"; then
@@ -247,6 +315,7 @@ if [ "${1:-}" = "--key" ]; then
   fm_send_record_interrupt "$2" || exit 1
 else
   MESSAGE=$*
+  fm_send_assert_recipient "$TARGET_BACKEND" "$T" "$EXPECT_RECIPIENT" || exit 1
   if [ "$MARK_FROM_FIRSTMATE" = 1 ]; then
     # Reuse an existing correlation id for recovery resends; otherwise create a
     # durable parent expectation before delivery. Transport success never

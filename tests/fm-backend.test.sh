@@ -682,10 +682,23 @@ run_send_case() {  # <bin-root> <fakebin> <log> <home> -- <send args...>
     "$bin/bin/fm-send.sh" "$@" >/dev/null 2>&1
 }
 
+# The old/new parity comparison exists to prove the fm-backend dispatcher
+# refactor kept fm-send's tmux call sequence identical. Two call classes are
+# intentionally NOT part of that sequence and are filtered out by name rather
+# than by weakening the diff:
+#   - the explicit-target preflight (`#{pane_id}`), which the dispatcher owns;
+#   - the recipient assertion (`list-windows` + `#{pane_current_command}`), which
+#     is a deliberate ADDITION over the old script - it classifies who is
+#     listening so a text send cannot report a shell prompt as a delivered
+#     steer. tests/fm-send-recipient.test.sh owns its behavior.
+# Everything else must still match byte for byte.
 strip_send_preflight() {  # <log>
-  local preflight
+  local preflight recipient_command recipient_inventory
   preflight=$'tmux\x1fdisplay-message\x1f-p\x1f-t\x1fsess:win\x1f#{pane_id}'
-  awk -v preflight="$preflight" '$0 != preflight { print }' "$1"
+  recipient_command=$'tmux\x1fdisplay-message\x1f-p\x1f-t\x1fsess:win\x1f#{pane_current_command}'
+  recipient_inventory=$'tmux\x1flist-windows\x1f-t\x1fsess\x1f-F\x1f#{window_name}'
+  awk -v preflight="$preflight" -v cmd="$recipient_command" -v inv="$recipient_inventory" \
+    '$0 != preflight && $0 != cmd && $0 != inv { print }' "$1"
 }
 
 test_send_conformance_old_vs_new() {
