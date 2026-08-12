@@ -38,16 +38,36 @@ export FM_TEST_GH_AXI_LOG="$TMP_ROOT/gh-axi.log"
 
 cat > "$FAKEBIN/curl" <<'SH'
 #!/usr/bin/env bash
-printf 'curl %s\n' "$*" >> "$FM_TEST_CURL_LOG"
-url=""
-for a in "$@"; do case "$a" in https://*) url=$a ;; esac; done
-case "$url" in
-  */pulls/70/merge) printf '' ;;
-  */pulls/70) printf '{"merged":true,"state":"closed","head":{"sha":"deadbeefcafefeed0000000000000000deadbeef"}}' ;;
-  */pulls/71) printf '{"merged":false,"state":"open","head":{"sha":"cafe000000000000000000000000000000000cafe"}}' ;;
-  *"/pulls?"*) printf '[{"number":70,"head":{"ref":"feat/merged"}},{"number":71,"head":{"ref":"feat/open"}}]' ;;
-  *) exit 22 ;;
+method=GET url= data= outfile= writefmt= answer= code= body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -X) method=$2; shift 2 ;;
+    -d) data=$2; shift 2 ;;
+    -o) outfile=$2; shift 2 ;;
+    -w) writefmt=$2; shift 2 ;;
+    -H) shift 2 ;;
+    http://*|https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+printf 'curl %s %s %s\n' "$method" "$url" "$data" >> "$FM_TEST_CURL_LOG"
+case "$method $url" in
+  "POST "*/pulls/70/merge) answer='200	' ;;
+  "POST "*/pulls/80/update) answer='200	{"style":"rebase"}' ;;
+  "POST "*/pulls/82/update) answer='409	{"message":"conflict"}' ;;
+  "GET "*/pulls/70) answer='200	{"merged":true,"state":"closed","head":{"sha":"deadbeefcafefeed0000000000000000deadbeef"}}' ;;
+  "GET "*/pulls/71) answer='200	{"merged":false,"state":"open","head":{"sha":"cafe000000000000000000000000000000000cafe"}}' ;;
+  "GET "*/pulls/80) answer='200	{"merged":false,"state":"open","head":{"sha":"deadbeefcafefeed0000000000000000deadbeef"}}' ;;
+  "GET "*/pulls/82) answer='200	{"merged":false,"state":"open","head":{"sha":"deadbeefcafefeed0000000000000000deadbeef"}}' ;;
+  "GET "*/commits/deadbeefcafefeed0000000000000000deadbeef/status) answer='200	{"state":"success"}' ;;
+  "GET "*/pulls?*) answer='200	[{"number":70,"head":{"ref":"feat/merged"}},{"number":71,"head":{"ref":"feat/open"}}]' ;;
+  *) answer='404	{"message":"not found"}' ;;
 esac
+code=${answer%%$'\t'*}
+body=${answer#*$'\t'}
+if [ -n "$outfile" ]; then printf '%s' "$body" > "$outfile"; else printf '%s' "$body"; fi
+[ -z "$writefmt" ] || printf '%s' "$code"
+exit 0
 SH
 cat > "$FAKEBIN/gh" <<'SH'
 #!/usr/bin/env bash
@@ -184,6 +204,40 @@ test_teardown_chain_failsafe_no_origin() {
   pass "teardown chain fail-safe: no origin -> no PR URL -> teardown cannot false-land unmerged work"
 }
 
+# fm_pr_update_branch POSTs the rebase-style update and echoes the NEW head.
+test_gitea_update_branch_posts_rebase() {
+  local out
+  : > "$FM_TEST_CURL_LOG"
+  out=$(fm_pr_update_branch "$GITEA_PR/80" "$GITEA_WT" rebase) || fail "update: rebase update returned non-zero"
+  assert_grep 'curl POST https://private-git.ocin.cloud/api/v1/repos/OpenCloud/core/pulls/80/update' "$FM_TEST_CURL_LOG" "update: did not POST to /pulls/<n>/update"
+  assert_grep '"style":"rebase"' "$FM_TEST_CURL_LOG" "update: did not request the rebase style"
+  [ "$out" = "deadbeefcafefeed0000000000000000deadbeef" ] \
+    || fail "update: did not echo the new head sha (got '$out')"
+  pass "fm_pr_update_branch POSTs the rebase update and echoes the new head"
+}
+
+# An unresolvable update (real rebase conflict) must fail non-zero so the merge
+# caller refuses rather than retrying blindly.
+test_gitea_update_conflict_fails() {
+  : > "$FM_TEST_CURL_LOG"
+  fm_pr_update_branch "$GITEA_PR/82" "$GITEA_WT" rebase >/dev/null 2>&1 \
+    && fail "update-conflict: a 409 update must fail (never claim the branch moved)"
+  pass "fm_pr_update_branch fails on a real rebase conflict (Gitea 409)"
+}
+
+# fm_pr_wait_ci_green polls the combined commit status: success -> 0 and echoes
+# success; a failure state -> 1 (the caller must never merge red).
+test_gitea_wait_ci_green_success() {
+  local out rc
+  set +e
+  out=$(FM_PR_CI_SLEEP_SECS=1 fm_pr_wait_ci_green "$GITEA_PR/80" "$GITEA_WT" 10)
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || fail "wait-ci: success status should return 0 (got $rc)"
+  [ "$out" = success ] || fail "wait-ci: did not echo success (got '$out')"
+  pass "fm_pr_wait_ci_green returns 0 on a green combined commit status"
+}
+
 test_host_detection
 test_parse_accepts_both_hosts
 test_parse_rejects_unsafe_and_malformed
@@ -196,3 +250,6 @@ test_gitea_number_from_branch
 test_teardown_chain_merged
 test_teardown_chain_open
 test_teardown_chain_failsafe_no_origin
+test_gitea_update_branch_posts_rebase
+test_gitea_update_conflict_fails
+test_gitea_wait_ci_green_success

@@ -100,6 +100,8 @@ SUB_HOME_MARKER=".fm-secondmate-home"
 . "$SCRIPT_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-pr-host-lib.sh
 . "$SCRIPT_DIR/fm-pr-host-lib.sh"
+# shellcheck source=bin/fm-tangle-lib.sh
+. "$SCRIPT_DIR/fm-tangle-lib.sh"
 if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
   echo "error: invalid teardown request" >&2
   exit 2
@@ -135,20 +137,17 @@ KIND=$(grep '^kind=' "$META" | cut -d= -f2- || true)
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ -n "$MODE" ] || MODE=no-mistakes
 
+# Resolve the branch that counts as "landed". fm_landing_branch (bin/fm-tangle-lib.sh)
+# is the one owner of that resolution and of the FM_MERGE_TARGET_BRANCH override
+# bin/fm-merge-local.sh honours; it prefers the project checkout's own working
+# branch so a home living on a long-lived fork branch stops reading landed work as
+# unlanded. The worktree's own branch is passed as the one branch that may never
+# be chosen, so a primary tangled onto the branch under test cannot make it count
+# as landed against itself. The landed-work test is otherwise unchanged: work must
+# be merged into the resolved branch or be on a remote before a worktree is
+# discarded.
 default_branch() {
-  local ref branch
-  ref=$(git -C "$PROJ" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
-  if [ -n "$ref" ]; then
-    echo "${ref#origin/}"
-    return 0
-  fi
-  for branch in main master; do
-    if git -C "$PROJ" show-ref --verify --quiet "refs/heads/$branch"; then
-      echo "$branch"
-      return 0
-    fi
-  done
-  return 1
+  fm_landing_branch "$PROJ" "$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
 }
 
 meta_value() {
