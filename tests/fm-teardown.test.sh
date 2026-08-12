@@ -49,6 +49,12 @@
 #   (w) index.lock mtime read failure                         -> lock kept, REFUSE
 #   (x) transient lock cleared after first failed return      -> retry ALLOW
 #   (y) persistent lock (never clears, not provably stale)    -> REFUSE loudly
+#
+# Non-vacuity (RED): the fork-branch-landing cases pin the landing-branch fix in
+# bin/fm-tangle-lib.sh. Neutering fm_landing_branch to the repo default (the
+# pre-fix origin/HEAD behaviour) turns fork-branch-landing red (correctly-landed
+# fork-branch work refused) while fork-branch-unlanded stays green (no false
+# approval). The neuter was applied and reverted during verification.
 set -u
 
 # shellcheck source=tests/lib.sh disable=SC1091
@@ -205,6 +211,31 @@ land_on_origin_main() {
   git -C "$tmp" -c user.email=t@t -c user.name=t commit -q -m "squash $file"
   git -C "$tmp" push -q origin HEAD:main
   rm -rf "$tmp"
+}
+
+# Land <file>=<content> as a single commit on origin's <branch>, simulating a
+# squash merge whose net change matches the task branch but whose commit differs.
+# Used for a fork-branch home: the PR merged onto the fork's own working branch,
+# NOT onto origin/main, so a default_branch() that resolves origin/HEAD (main)
+# refuses correctly-landed work. Args: case_dir branch file content
+land_on_origin_branch() {
+  local case_dir=$1 branch=$2 file=$3 content=$4 tmp
+  tmp="$case_dir/_land"
+  git clone -q "$case_dir/origin.git" "$tmp"
+  git -C "$tmp" checkout -q -b "$branch" origin/main 2>/dev/null || true
+  printf '%s\n' "$content" > "$tmp/$file"
+  git -C "$tmp" add -- "$file"
+  git -C "$tmp" -c user.email=t@t -c user.name=t commit -q -m "squash $file"
+  git -C "$tmp" push -q origin "HEAD:$branch"
+  rm -rf "$tmp"
+}
+
+# Move the project checkout onto a long-lived fork working branch. origin/HEAD
+# keeps pointing at main and always will, because the fork branch is ours.
+project_on_fork_branch() {
+  local case_dir=$1 branch=$2
+  git -C "$case_dir/project" checkout -q -b "$branch" main
+  git -C "$case_dir/project" push -q origin "$branch"
 }
 
 # Override GitHub lookups to report PR 7 as merged with the supplied head.
@@ -724,6 +755,54 @@ test_squash_merged_pr_allows_replayed_unpushed_patch() {
   expect_code 0 "$rc" "squash-replayed-patch: teardown should succeed when unpushed local patch is in the merged PR head"
   ! grep -q REFUSED "$case_dir/stderr" || fail "squash-replayed-patch: teardown printed a REFUSED line"
   pass "squash-merged PR accepts replayed unpushed local patches contained in the PR head"
+}
+
+# Class 3, fork-branch home: the project checkout lives on a long-lived fork
+# working branch (feat/fork-line), and the crew work was squash-merged onto THAT
+# branch - not onto main, which origin/HEAD still points at. Before fm_landing_branch,
+# default_branch() resolved origin/HEAD -> main, so content_in_default compared
+# against main and refused correctly-landed work (the recurring 'unlanded' false
+# positive). Now the resolved branch is the checkout's own working branch, and
+# the content is there. No pr= recorded, so the content check is the ONLY signal.
+test_fork_branch_landing_squash_allows() {
+  local case_dir rc
+  case_dir=$(make_case fork-branch-landing)
+  write_meta "$case_dir" no-mistakes ship
+  wt_commit_file "$case_dir" feature.txt hello "add feature"
+  project_on_fork_branch "$case_dir" feat/fork-line
+  # Squash-merge the work onto the fork branch: same content, different commit.
+  land_on_origin_branch "$case_dir" feat/fork-line feature.txt hello
+  # No pr= / pr_head= recorded (yolo/no-CI merge), so the content check decides.
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "fork-branch-landing: teardown should succeed when work squash-merged onto the checkout's own fork branch"
+  ! grep -q REFUSED "$case_dir/stderr" || fail "fork-branch-landing: teardown printed a REFUSED line"
+  pass "squash-merged work on a fork working branch is torn down without an override (landing-branch fix)"
+}
+
+# Genuinely unlanded work must STILL refuse in the fork-branch home: the content
+# is on neither the fork branch nor main, and no PR is recorded. This is the
+# both-directions proof the coding-guidelines rule demands.
+test_fork_branch_unlanded_still_refuses() {
+  local case_dir rc
+  case_dir=$(make_case fork-branch-unlanded)
+  write_meta "$case_dir" no-mistakes ship
+  wt_commit_file "$case_dir" feature.txt hello "add feature"
+  project_on_fork_branch "$case_dir" feat/fork-line
+  # Nothing landed anywhere: the fork branch is at main's tip, no PR recorded.
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "fork-branch-unlanded: genuinely unlanded work must still refuse"
+  grep -q REFUSED "$case_dir/stderr" || fail "fork-branch-unlanded: no REFUSED line in stderr"
+  pass "genuinely unlanded work still refuses in a fork-branch home (no false approval)"
 }
 
 test_merged_pr_with_later_local_commit_refuses() {
@@ -1277,6 +1356,8 @@ test_squash_merged_branch_deleted_allows
 test_squash_merged_pr_allows_when_head_ancestor_of_pr_head
 test_no_pr_recorded_discovers_merged_pr_by_branch_allows
 test_squash_merged_pr_allows_replayed_unpushed_patch
+test_fork_branch_landing_squash_allows
+test_fork_branch_unlanded_still_refuses
 test_merged_pr_with_later_local_commit_refuses
 test_pr_check_does_not_refresh_stale_pr_head
 test_pr_check_records_remote_head_when_local_lags

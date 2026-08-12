@@ -13,6 +13,12 @@
 # These cases pin: the shared lib's branch classification, the fm-guard banner,
 # the fm-bootstrap problem line, the brief assertion ordering, and the fm-spawn
 # abort - all hermetic over temp git repos and fakebins.
+#
+# Non-vacuity (RED): neutering bin/fm-tangle-lib.sh's fm_landing_branch to
+# resolve only the repo default (the pre-fix origin/HEAD behaviour) turns
+# tests/fm-teardown.test.sh's fork-branch-landing case red (correctly-landed
+# fork-branch work read as unlanded) while the unlanded-still-refuses case
+# stays green. The neuter was applied and reverted during verification.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -58,6 +64,73 @@ ROWS
   out=$(fm_primary_tangle_branch "$TMP_ROOT" || true)
   [ -z "$out" ] || fail "non-git dir wrongly reported a tangle: '$out'"
   pass "fm_primary_tangle_branch: feature branch alarms; default/detached/non-git stay silent"
+}
+
+# A fork declares its permanent working line via config/primary-branch (or
+# FM_PRIMARY_BRANCH), so the primary checkout sitting on it is NOT a tangle even
+# though origin/HEAD still points at main. The declaration fixes the fork-branch
+# home's guard; it must never mask a REAL tangle on some other branch.
+test_expected_primary_declares_fork_branch() {
+  local repo out cfg
+  repo=$(make_repo "$TMP_ROOT/primary-repo")
+  mkdir -p "$repo/config"
+
+  git -C "$repo" checkout -q -B feat/fork-line
+  out=$(fm_primary_tangle_branch "$repo" || true)
+  [ "$out" = "feat/fork-line" ] \
+    || fail "expected-primary: undeclared fork branch should still alarm (got '$out')"
+
+  printf '%s\n' "feat/fork-line" > "$repo/config/primary-branch"
+  out=$(fm_primary_tangle_branch "$repo" || true)
+  [ -z "$out" ] || fail "expected-primary: declared primary branch was reported as a tangle: '$out'"
+
+  git -C "$repo" checkout -q -B fm/real-tangle
+  out=$(fm_primary_tangle_branch "$repo" || true)
+  [ "$out" = "fm/real-tangle" ] \
+    || fail "expected-primary: a real tangle was masked by the primary-branch declaration (got '$out')"
+
+  git -C "$repo" checkout -q -B feat/fork-line
+  out=$(FM_PRIMARY_BRANCH=feat/fork-line fm_primary_tangle_branch "$repo" || true)
+  [ -z "$out" ] || fail "expected-primary: FM_PRIMARY_BRANCH env did not quiet the declared branch"
+  pass "fm_expected_primary_branch: config/primary-branch and FM_PRIMARY_BRANCH quiet the fork line, never a real tangle"
+}
+
+# fm_landing_branch is the one owner of "which branch counts as landed": the
+# explicit override first, then the checkout's OWN working branch, then the
+# default. Resolving from origin/HEAD alone reads correctly-landed fork-branch
+# work as unlanded (the defect that shipped three times).
+test_landing_branch_resolution() {
+  local repo n=0 label override head expect out
+  repo=$(make_repo "$TMP_ROOT/landing-repo")
+  git -C "$repo" checkout -q -B feat/fork-line
+  git -C "$repo" checkout -q main
+
+  while IFS='|' read -r label override head expect; do
+    [ -n "$label" ] || continue
+    n=$((n + 1))
+    if [ -n "$override" ]; then
+      out=$(FM_MERGE_TARGET_BRANCH="$override" fm_landing_branch "$repo" fm/task-x1 || true)
+    elif [ -n "$head" ]; then
+      git -C "$repo" checkout -q -B "$head"
+      out=$(fm_landing_branch "$repo" fm/task-x1 || true)
+      git -C "$repo" checkout -q main
+    else
+      out=$(fm_landing_branch "$repo" fm/task-x1 || true)
+    fi
+    [ "$out" = "$expect" ] || fail "$label: expected landing='$expect', got '$out'"
+  done <<'ROWS'
+ordinary checkout resolves the repo default|||main
+fork working branch resolves itself||feat/fork-line|feat/fork-line
+explicit override wins|feat/fork-line||feat/fork-line
+ROWS
+  # The exclusion argument: a primary checkout sitting ON the task branch must
+  # not make it count as landed against itself. fm/task-x1 is the not-branch, so
+  # resolution falls through to the default instead of reporting "identical".
+  git -C "$repo" checkout -q -B fm/task-x1
+  out=$(fm_landing_branch "$repo" fm/task-x1 || true)
+  [ "$out" = "main" ] || fail "landing: the branch under test was chosen as its own landing branch (got '$out')"
+  git -C "$repo" checkout -q main
+  pass "fm_landing_branch: override, fork working branch, then default; the task branch is never its own target"
 }
 
 # --- GUARD 2a: fm-guard banner ----------------------------------------------
@@ -302,6 +375,8 @@ test_spawn_tmux_window_construction() {
 }
 
 test_lib_classification
+test_expected_primary_declares_fork_branch
+test_landing_branch_resolution
 test_guard_banner
 test_bootstrap_line
 test_brief_assertion_precedes_branch

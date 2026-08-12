@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Perform the approved local merge for a local-only ship task: fast-forward the
-# project's default branch to the crewmate's fm/<id> branch.
+# project's landing branch to the crewmate's fm/<id> branch.
+#
+# Landing branch resolution (origin/HEAD, the checkout's own working branch, or
+# the explicit FM_MERGE_TARGET_BRANCH override) lives in bin/fm-tangle-lib.sh's
+# fm_landing_branch and is shared with bin/fm-teardown.sh.
 #
 # This is firstmate's merge gate-action (the captain's merge authority applied
 # locally instead of via a GitHub PR). It is the one sanctioned exception to hard
@@ -16,6 +20,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
+# shellcheck source=bin/fm-tangle-lib.sh
+. "$SCRIPT_DIR/fm-tangle-lib.sh"
 "$FM_ROOT/bin/fm-guard.sh" || true
 ID=${1:?usage: fm-merge-local.sh <task-id>}
 META="$STATE/$ID.meta"
@@ -25,20 +31,18 @@ PROJ=$(grep '^project=' "$META" | cut -d= -f2-)
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ "$MODE" = local-only ] || { echo "error: task $ID is mode=$MODE, not local-only; merge PR tasks with bin/fm-pr-merge.sh <id> <PR url> after approval" >&2; exit 1; }
 
+# Resolve the branch the fast-forward lands on. fm_landing_branch
+# (bin/fm-tangle-lib.sh) is the one owner of that resolution: the explicit
+# FM_MERGE_TARGET_BRANCH override first, then the project checkout's own working
+# branch, then the repo default. Resolving from origin/HEAD alone forced the
+# override by hand in any home whose working line is a long-lived fork branch.
+# fm/<id> is passed as the one branch that may never be chosen: a primary tangled
+# onto it would otherwise "fast-forward" it onto itself and report a landing that
+# never happened. Every guard below still applies to the resolved branch: the
+# checkout must already be on it, clean, and the merge must be a clean
+# fast-forward.
 default_branch() {
-  local ref branch
-  ref=$(git -C "$PROJ" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
-  if [ -n "$ref" ]; then
-    echo "${ref#origin/}"
-    return 0
-  fi
-  for branch in main master; do
-    if git -C "$PROJ" show-ref --verify --quiet "refs/heads/$branch"; then
-      echo "$branch"
-      return 0
-    fi
-  done
-  return 1
+  fm_landing_branch "$PROJ" "fm/$ID"
 }
 
 BRANCH="fm/$ID"

@@ -74,6 +74,17 @@ Mark an axis not applicable only after inspecting its integration surface, and u
 For critical safety, routing, startup, and supervision infrastructure, prefer deterministic and idempotent enforcement over relying on agent memory alone.
 Keep instructions as the authority and discovery layer, but make repeated execution converge safely and make invalid or unsafe states fail closed wherever the runtime can enforce them.
 
+## Landing-branch resolution
+
+Never resolve a landing branch, merge target, or review comparison base from `origin/HEAD` directly.
+Call `fm_landing_branch <dir> [not-branch]` (`bin/fm-tangle-lib.sh`), the single owner of that resolution.
+`origin/HEAD` is main forever in a home whose working line is a long-lived fork branch, because the fork branch is ours, so work genuinely landed there reads as unlanded.
+That bug shipped three times: `bin/fm-spawn.sh`, then `bin/fm-teardown.sh`, whose refusal of correctly-landed work was the ORDINARY case in such a home, and `bin/fm-merge-local.sh`, which had to be driven by hand with `FM_MERGE_TARGET_BRANCH`.
+A safety check that is wrong by default is worse than the slots it wastes: it teaches an operator that its refusals are spurious and trains the reflex to reach for `--force`.
+Always pass the branch under test as `not-branch`.
+Comparing a branch against ITSELF always says identical, so a primary checkout sitting on that branch would let teardown call unlanded work landed and let merge-local report a landing that never happened.
+Prove both directions when you touch this: the fork-branch case must resolve without an override, and genuinely unlanded work must still refuse.
+
 ## Repo style rules
 
 - Put one full sentence per line in tracked Markdown.

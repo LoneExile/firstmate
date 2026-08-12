@@ -102,5 +102,40 @@ if [ "$(fm_pr_host "$URL")" = github ]; then
   gh-axi pr merge "$PR_NUMBER" --repo "$PR_OWNER/$PR_REPO" ${merge_args[@]+"${merge_args[@]}"} "$@"
 else
   WT=$(grep '^worktree=' "$META" | tail -1 | cut -d= -f2- || true)
-  fm_pr_merge "$URL" "$(requested_method "$@")" "$WT"
+  method=$(requested_method "$@")
+  # Gitea auto-update flow: Gitea refuses to merge a PR whose head branch is
+  # behind its base (405) or conflicts with it (409) - the recurring fleet
+  # failure where every merge needed the manual update-branch -> wait-CI ->
+  # merge dance. Do that dance here, once, in one command: update the PR branch
+  # (rebase style, so same-line conflicts the base moved are replayed rather
+  # than merging base into head), wait for CI green on the NEW head, then merge.
+  # Safety: never merge red. A failure/error status, or a timeout before CI
+  # settles, refuses with the state shown; the caller can retry later.
+  if ! fm_pr_merge "$URL" "$method" "$WT"; then
+    case "$FM_GITEA_STATUS" in
+      405|409)
+        echo "PR #$PR_NUMBER is behind or conflicts with its base (Gitea $FM_GITEA_STATUS); updating the branch and waiting for CI on the new head before merging" >&2
+        if ! fm_pr_update_branch "$URL" "$WT" rebase >/dev/null; then
+          echo "error: merge refused after the update failed; the PR needs human resolution" >&2
+          exit 1
+        fi
+        if ! state=$(fm_pr_wait_ci_green "$URL" "$WT" "${FM_PR_MERGE_CI_TIMEOUT:-900}"); then
+          case "$state" in
+            failure|error)
+              echo "error: PR #$PR_NUMBER CI is $state on the updated head; refusing to merge red" >&2
+              ;;
+            *)
+              echo "error: PR #$PR_NUMBER CI did not settle green within ${FM_PR_MERGE_CI_TIMEOUT:-900}s; refusing to merge on an unknown state" >&2
+              ;;
+          esac
+          exit 1
+        fi
+        echo "CI green on PR #$PR_NUMBER's updated head; merging" >&2
+        fm_pr_merge "$URL" "$method" "$WT"
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+  fi
 fi

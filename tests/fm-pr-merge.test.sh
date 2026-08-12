@@ -14,6 +14,16 @@
 #   (f) malformed PR URL fails fast without calling gh-axi
 #   (g) explicit merge method is not overridden by the default --squash
 #   (h) repo override args fail fast because the repo comes from the URL
+#   (i) Gitea 405 (behind base) auto-updates, waits CI green, then merges
+#   (j) Gitea 405 with red CI on the updated head refuses (never merge red)
+#   (k) Gitea CI that never settles refuses on timeout
+#   (l) Gitea 409 (same-line conflict) rebase-updates then merges
+#   (m) an unresolvable rebase update (Gitea 409 on the update) refuses
+#
+# Non-vacuity (RED): neutering the auto-update branch in bin/fm-pr-merge.sh
+# (making the 405/409 case exit 1 without updating) turns (i) red; neutering
+# the "refusing to merge red" refusal turns (j) red with the merge retried on
+# the red head. Both neuters were applied and reverted during verification.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -101,31 +111,83 @@ run_pr_merge() {
   return "$rc"
 }
 
-# Gitea REST mock: answers the pull GET (head sha) and records the merge POST.
-# fm-pr-check.sh's head lookup and fm_pr_merge both go through this curl stub, so
-# the whole Gitea path runs without touching gh-axi.
+# Gitea REST mock: answers the pull GET (head sha), the merge POST, the
+# update-branch POST, and the commit-status GET. fm-pr-check.sh's head lookup
+# and fm_pr_merge/fm_pr_update_branch/fm_pr_wait_ci_green all go through the
+# same transport helper, so the whole Gitea path runs without touching gh-axi.
+#
+# The curl stub emulates the flags the transport depends on - `-o <file>` for
+# the body and `-w %{http_code}` for the status - and exits 0 for any answered
+# request, as real curl does without -f.
+#
+# Failure injection (env, per case):
+#   FM_TEST_GITEA_MERGE_FAILS      number of leading merge attempts that fail
+#                                  (default 0 - the first merge succeeds)
+#   FM_TEST_GITEA_MERGE_FAIL_CODE  HTTP code for those failing attempts
+#                                  (default 405 - head branch behind base)
+#   FM_TEST_GITEA_UPDATE_CODE      HTTP code the update-branch POST answers
+#                                  (default 200; 409 exercises a real conflict)
+#   FM_TEST_GITEA_CI_STATE         commit-status state (default success)
+#   FM_TEST_GITEA_MERGE_COUNT      counter file for merge attempts
 add_gitea_mocks() {
   local case_dir=$1
+  cat > "$case_dir/fakebin/_gitea_fixture" <<'SH'
+#!/usr/bin/env bash
+method=$1 url=$2 n=0
+case "$method $url" in
+  "POST "*/pulls/*/merge)
+    if [ -n "${FM_TEST_GITEA_MERGE_COUNT:-}" ] && [ -f "$FM_TEST_GITEA_MERGE_COUNT" ]; then
+      n=$(cat "$FM_TEST_GITEA_MERGE_COUNT")
+    fi
+    n=$((n + 1))
+    if [ -n "${FM_TEST_GITEA_MERGE_COUNT:-}" ]; then
+      printf '%s' "$n" > "$FM_TEST_GITEA_MERGE_COUNT"
+    fi
+    if [ "$n" -le "${FM_TEST_GITEA_MERGE_FAILS:-0}" ]; then
+      printf '%s\t{"message":"%s"}' "${FM_TEST_GITEA_MERGE_FAIL_CODE:-405}" "${FM_TEST_GITEA_MERGE_FAIL_MSG:-head branch is behind the base branch}"
+    else
+      printf '200\t{"merged":true}'
+    fi
+    ;;
+  "POST "*/pulls/*/update)
+    printf '%s\t{"style":"rebase"}' "${FM_TEST_GITEA_UPDATE_CODE:-200}"
+    ;;
+  "GET "*/pulls/*)
+    printf '200\t{"merged":false,"state":"open","head":{"sha":"%s"}}' "${FM_TEST_GITEA_HEAD:-deadbeefcafefeed0000000000000000deadbeef}"
+    ;;
+  "GET "*/commits/*/status)
+    printf '200\t{"state":"%s"}' "${FM_TEST_GITEA_CI_STATE:-success}"
+    ;;
+  *) printf '404\t{"message":"not found"}' ;;
+esac
+SH
   cat > "$case_dir/fakebin/curl" <<'SH'
 #!/usr/bin/env bash
-method=GET url= data=
+method=GET url= data= outfile= writefmt=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -X) method=$2; shift 2 ;;
     -d) data=$2; shift 2 ;;
+    -o) outfile=$2; shift 2 ;;
+    -w) writefmt=$2; shift 2 ;;
     -H) shift 2 ;;
     http://*|https://*) url=$1; shift ;;
     *) shift ;;
   esac
 done
 printf '%s %s %s\n' "$method" "$url" "$data" >> "$FM_TEST_CURL_LOG"
-case "$method $url" in
-  "POST "*/pulls/*/merge) exit 0 ;;
-  "GET "*/pulls/*) printf '{"merged":false,"state":"open","head":{"sha":"%s"}}\n' "${FM_TEST_GITEA_HEAD:-deadbeefcafefeed0000000000000000deadbeef}" ;;
-  *) exit 22 ;;
-esac
+answer=$("${0%/*}/_gitea_fixture" "$method" "$url")
+code=${answer%%$'\t'*}
+body=${answer#*$'\t'}
+if [ -n "$outfile" ]; then
+  printf '%s' "$body" > "$outfile"
+else
+  printf '%s' "$body"
+fi
+[ -z "$writefmt" ] || printf '%s' "$code"
+exit 0
 SH
-  chmod +x "$case_dir/fakebin/curl"
+  chmod +x "$case_dir/fakebin/_gitea_fixture" "$case_dir/fakebin/curl"
 }
 
 test_records_pr_and_head_before_merging() {
@@ -369,6 +431,155 @@ test_gitea_explicit_merge_method_via_rest() {
   pass "fm-pr-merge honors an explicit Gitea merge method (--rebase) on the REST merge"
 }
 
+# Class 1: Gitea 405 "head branch is behind base" is the recurring fleet merge
+# failure. fm-pr-merge must auto-update the PR branch, wait for CI green on the
+# NEW head, then merge - one command instead of the manual dance.
+test_gitea_405_auto_updates_branch_and_merges() {
+  local case_dir rc
+  case_dir=$(make_case gitea-405-update)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  : > "$case_dir/curl.log"
+
+  set +e
+  FM_TEST_GITEA_MERGE_COUNT="$case_dir/merge-count" \
+  FM_TEST_GITEA_MERGE_FAILS=1 \
+  FM_PR_MERGE_CI_TIMEOUT=30 \
+  FM_PR_CI_SLEEP_SECS=1 \
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/31 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "gitea-405-update: fm-pr-merge should auto-update and merge the PR"
+  grep -qE '^POST https://gitea\.example\.com/api/v1/repos/example/repo/pulls/31/update ' "$case_dir/curl.log" \
+    || fail "gitea-405-update: the PR branch was not updated via the Gitea update API"
+  grep -qE '"style":"rebase"' "$case_dir/curl.log" \
+    || fail "gitea-405-update: the update did not request the rebase style"
+  grep -qE '^GET https://gitea\.example\.com/api/v1/repos/example/repo/commits/.*/status ' "$case_dir/curl.log" \
+    || fail "gitea-405-update: CI was not polled on the updated head"
+  merge_count=$(grep -cE '^POST https://gitea\.example\.com/api/v1/repos/example/repo/pulls/31/merge ' "$case_dir/curl.log")
+  [ "$merge_count" -ge 2 ] \
+    || fail "gitea-405-update: expected a failed merge attempt then a successful retry, got $merge_count"
+  assert_grep 'pr=https://gitea.example.com/example/repo/pulls/31' "$case_dir/state/task-x1.meta" \
+    "gitea-405-update: pr= was not recorded"
+  pass "fm-pr-merge auto-updates a Gitea 405 (behind base), waits CI green, then merges in one command"
+}
+
+# Safety: never merge red. When the updated head's CI is failure/error, the
+# merge must be refused, not retried.
+test_gitea_405_never_merges_red() {
+  local case_dir rc merge_count
+  case_dir=$(make_case gitea-405-red)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  : > "$case_dir/curl.log"
+
+  set +e
+  FM_TEST_GITEA_MERGE_COUNT="$case_dir/merge-count" \
+  FM_TEST_GITEA_MERGE_FAILS=1 \
+  FM_TEST_GITEA_CI_STATE=failure \
+  FM_PR_MERGE_CI_TIMEOUT=30 \
+  FM_PR_CI_SLEEP_SECS=1 \
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/32 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "gitea-405-red: a red CI on the updated head must refuse the merge"
+  assert_grep 'refusing to merge red' "$case_dir/stderr" \
+    "gitea-405-red: refusal did not say the CI was red"
+  merge_count=$(grep -cE '^POST https://gitea\.example\.com/api/v1/repos/example/repo/pulls/32/merge ' "$case_dir/curl.log")
+  [ "$merge_count" -eq 1 ] \
+    || fail "gitea-405-red: merge was retried on a red head (attempts: $merge_count)"
+  pass "fm-pr-merge never merges a Gitea PR whose updated head CI is red"
+}
+
+# Safety: a CI that never settles must refuse, not merge on an unknown state.
+test_gitea_405_ci_timeout_refuses() {
+  local case_dir rc merge_count
+  case_dir=$(make_case gitea-405-timeout)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  : > "$case_dir/curl.log"
+
+  set +e
+  FM_TEST_GITEA_MERGE_COUNT="$case_dir/merge-count" \
+  FM_TEST_GITEA_MERGE_FAILS=1 \
+  FM_TEST_GITEA_CI_STATE=pending \
+  FM_PR_MERGE_CI_TIMEOUT=2 \
+  FM_PR_CI_SLEEP_SECS=1 \
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/33 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "gitea-405-timeout: a CI that never settles must refuse the merge"
+  assert_grep 'did not settle green' "$case_dir/stderr" \
+    "gitea-405-timeout: refusal did not mention the CI timeout"
+  merge_count=$(grep -cE '^POST https://gitea\.example\.com/api/v1/repos/example/repo/pulls/33/merge ' "$case_dir/curl.log")
+  [ "$merge_count" -eq 1 ] \
+    || fail "gitea-405-timeout: merge was retried without a CI verdict (attempts: $merge_count)"
+  pass "fm-pr-merge refuses to merge when the updated head CI never settles green"
+}
+
+# Class 2: Gitea 409 same-line conflicts from racing pin/cascade PRs. The update
+# (rebase style) replays the PR's commits onto the moved base, which is the
+# rebase-before-merge lane the manual dance used; the flow then merges.
+test_gitea_409_conflict_auto_updates_and_merges() {
+  local case_dir rc
+  case_dir=$(make_case gitea-409-update)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  : > "$case_dir/curl.log"
+
+  set +e
+  FM_TEST_GITEA_MERGE_COUNT="$case_dir/merge-count" \
+  FM_TEST_GITEA_MERGE_FAILS=1 \
+  FM_TEST_GITEA_MERGE_FAIL_CODE=409 \
+  FM_TEST_GITEA_MERGE_FAIL_MSG="Merge conflict" \
+  FM_PR_MERGE_CI_TIMEOUT=30 \
+  FM_PR_CI_SLEEP_SECS=1 \
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/34 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "gitea-409-update: a same-line conflict should update (rebase) then merge"
+  grep -qE '^POST https://gitea\.example\.com/api/v1/repos/example/repo/pulls/34/update ' "$case_dir/curl.log" \
+    || fail "gitea-409-update: the conflicting PR branch was not updated"
+  pass "fm-pr-merge rebase-updates a Gitea 409 (same-line conflict) before merging"
+}
+
+# A genuine rebase conflict on the update itself must refuse - the update is the
+# resolution lane, and when it cannot resolve, a human must.
+test_gitea_update_conflict_refuses() {
+  local case_dir rc
+  case_dir=$(make_case gitea-update-conflict)
+  mkdir -p "$case_dir/wt"
+  add_gitea_mocks "$case_dir"
+  : > "$case_dir/curl.log"
+
+  set +e
+  FM_TEST_GITEA_MERGE_COUNT="$case_dir/merge-count" \
+  FM_TEST_GITEA_MERGE_FAILS=1 \
+  FM_TEST_GITEA_UPDATE_CODE=409 \
+  FM_PR_MERGE_CI_TIMEOUT=30 \
+  FM_PR_CI_SLEEP_SECS=1 \
+  run_pr_merge "$case_dir" task-x1 https://gitea.example.com/example/repo/pulls/35 \
+    > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "gitea-update-conflict: an unresolvable update must refuse the merge"
+  assert_grep 'human resolution' "$case_dir/stderr" \
+    "gitea-update-conflict: refusal did not say the conflict needs a human"
+  merge_count=$(grep -cE '^POST https://gitea\.example\.com/api/v1/repos/example/repo/pulls/35/merge ' "$case_dir/curl.log")
+  [ "$merge_count" -eq 1 ] \
+    || fail "gitea-update-conflict: merge was retried after the update failed (attempts: $merge_count)"
+  pass "fm-pr-merge refuses when the rebase update itself conflicts"
+}
+
 test_records_pr_and_head_before_merging
 test_merge_failure_propagates_after_recording
 test_extra_merge_args_forwarded
@@ -381,3 +592,8 @@ test_method_equals_merge_method_not_overridden
 test_parses_pr_url_for_gh_axi
 test_gitea_pr_records_and_merges_via_rest
 test_gitea_explicit_merge_method_via_rest
+test_gitea_405_auto_updates_branch_and_merges
+test_gitea_405_never_merges_red
+test_gitea_405_ci_timeout_refuses
+test_gitea_409_conflict_auto_updates_and_merges
+test_gitea_update_conflict_refuses
